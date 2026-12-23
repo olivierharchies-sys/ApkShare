@@ -4,16 +4,21 @@ import android.Manifest
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothManager
 import android.content.Intent
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.location.LocationManager
+import android.media.MediaScannerConnection
 import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
+import android.os.SystemClock
 import android.provider.OpenableColumns
 import android.provider.Settings
 import android.text.format.Formatter
+import android.view.View
+import android.view.WindowManager
 import android.webkit.MimeTypeMap
 import android.widget.ArrayAdapter
 import android.widget.Toast
@@ -22,6 +27,7 @@ import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import androidx.core.content.IntentCompat
 import androidx.core.location.LocationManagerCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
@@ -41,6 +47,8 @@ import com.google.android.gms.nearby.connection.PayloadTransferUpdate
 import com.google.android.gms.nearby.connection.Strategy
 import java.io.File
 import java.io.FileInputStream
+import java.io.IOException
+import java.util.concurrent.Executors
 
 class MainActivity : AppCompatActivity() {
 
@@ -61,9 +69,44 @@ class MainActivity : AppCompatActivity() {
     // « Envoyer plus tard » : fichiers copiés dans filesDir/outbox, envoyés une seule fois
     // à la prochaine connexion en tant qu'émetteur, puis supprimés de la file.
     private var isSender = false
-    private val outgoing = mutableMapOf<Long, File>()   // id de payload -> fichier de la file
     private val outboxDir: File
         get() = File(filesDir, "outbox").apply { mkdirs() }
+
+    /** Transfert en cours (envoi ou réception). */
+    private class Transfer(
+        val name: String,
+        val sending: Boolean,
+        val queueFile: File? = null,   // fichier de la file « plus tard »
+        val temp: File? = null         // archive temporaire à supprimer
+    ) {
+        var speed = 0.0                // octets par seconde, lissé
+        private var lastTime = SystemClock.elapsedRealtime()
+        private var lastBytes = 0L
+
+        /** Renvoie vrai quand l'affichage mérite d'être rafraîchi. */
+        fun update(bytes: Long): Boolean {
+            val now = SystemClock.elapsedRealtime()
+            val elapsed = now - lastTime
+            if (elapsed < 500) return false
+            val current = (bytes - lastBytes) * 1000.0 / elapsed
+            speed = if (speed == 0.0) current else speed * 0.7 + current * 0.3
+            lastTime = now
+            lastBytes = bytes
+            return true
+        }
+    }
+
+    private val transfers = linkedMapOf<Long, Transfer>()   // id de payload -> transfert
+    private val toSend = mutableListOf<SendItem>()          // à envoyer dès la connexion
+    private val io = Executors.newSingleThreadExecutor()    // copies hors du thread principal
+
+    // Appareils trouvés pendant la recherche : id -> nom
+    private val devices = linkedMapOf<String, String>()
+    private var deviceAdapter: ArrayAdapter<String>? = null
+    private var deviceDialog: AlertDialog? = null
+    private var codeDialog: AlertDialog? = null
+    private var connecting = false
+    private var searching = false
 
     private val receivedFiles = mutableListOf<File>()
     private lateinit var listAdapter: ArrayAdapter<String>
@@ -173,6 +216,32 @@ class MainActivity : AppCompatActivity() {
             false
         ) { openUnknownSourcesSettings() }
 
+        // 7. Stockage public des fichiers reçus (Android 10 et moins)
+        if (Build.VERSION.SDK_INT <= 29) {
+            list += Check(
+                "Enregistrement dans Téléchargements (recommandé)",
+                ReceivedStorage.canUsePublic(this),
+                false
+            ) {
+                permissionLauncher.launch(
+                    arrayOf(
+                        Manifest.permission.READ_EXTERNAL_STORAGE,
+                        Manifest.permission.WRITE_EXTERNAL_STORAGE
+                    )
+                )
+            }
+        }
+
+        // 8. Notification de transfert (Android 13 et plus)
+        if (Build.VERSION.SDK_INT >= 33) {
+            list += Check(
+                "Notifications autorisées (recommandé)",
+                ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) ==
+                    PackageManager.PERMISSION_GRANTED,
+                false
+            ) { permissionLauncher.launch(arrayOf(Manifest.permission.POST_NOTIFICATIONS)) }
+        }
+
         return list
     }
 
@@ -236,6 +305,7 @@ class MainActivity : AppCompatActivity() {
         }
         builder.setNegativeButton(if (reportMode) "Fermer" else "Annuler") { _, _ ->
             pendingReady = null
+            if (!reportMode) clearToSend()
             reportMode = false
         }
         checkDialog = builder.show()
@@ -308,6 +378,7 @@ class MainActivity : AppCompatActivity() {
             openReceived(receivedFiles[position])
         }
 
+        migrateReceived()
         loadReceivedFiles()
 
         binding.checkButton.setOnClickListener { showReport() }
@@ -315,13 +386,19 @@ class MainActivity : AppCompatActivity() {
         binding.sendButton.setOnClickListener { ensureReady { startSending() } }
         binding.pickButton.setOnClickListener {
             try {
-                pickFile.launch(arrayOf("*/*"))
+                pickFiles.launch(arrayOf("*/*"))
             } catch (e: Exception) {
                 // Android TV : pas de sélecteur de fichiers sur beaucoup de modèles
-                setStatus("Aucun sélecteur de fichiers sur cet appareil : utilisez-le comme récepteur.")
+                setStatus("Aucun sélecteur sur cet appareil : passez par le gestionnaire de fichiers.")
             }
         }
-        binding.stopButton.setOnClickListener { stopAll() }
+        binding.appsButton.setOnClickListener { showInstalledApps() }
+        binding.cancelButton.setOnClickListener { showCancelDialog() }
+        binding.stopButton.setOnClickListener {
+            clearToSend()
+            stopAll()
+            setStatus("Arrêté.")
+        }
         binding.laterButton.setOnClickListener { showOutboxDialog() }
         refreshLaterButton()
         binding.fileManagerButton.setOnClickListener {
@@ -332,6 +409,35 @@ class MainActivity : AppCompatActivity() {
         if (savedInstanceState == null && buildChecks().any { !it.ok && it.required }) {
             showReport()
         }
+        handleIntent(intent, savedInstanceState == null)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handleIntent(intent, true)
+    }
+
+    /** Fichiers venant du gestionnaire de fichiers ou du menu « Partager » d'Android. */
+    private fun handleIntent(intent: Intent, fresh: Boolean) {
+        val files = handoff
+        handoff = emptyList()
+        if (files.isNotEmpty()) {
+            sendItems(files.map { SendItem(Uri.fromFile(it), it.name) })
+            return
+        }
+        if (!fresh || intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return
+        val uris: List<Uri> = when (intent.action) {
+            Intent.ACTION_SEND -> listOfNotNull(
+                IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)
+            )
+            Intent.ACTION_SEND_MULTIPLE -> IntentCompat.getParcelableArrayListExtra(
+                intent, Intent.EXTRA_STREAM, Uri::class.java
+            ).orEmpty()
+            else -> return
+        }
+        // content:// uniquement : une autre appli ne doit pas désigner nos fichiers privés
+        val items = uris.filter { it.scheme == "content" }.map { SendItem(it, queryName(it)) }
+        if (items.isEmpty()) setStatus("Ce contenu ne peut pas être envoyé.") else sendItems(items)
     }
 
     override fun onResume() {
@@ -355,18 +461,25 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         super.onDestroy()
         checkDialog?.dismiss()
+        clearToSend()
         stopAll()
+        io.shutdown()   // les copies déjà lancées se terminent
     }
 
     // ---------- Réception (annonce) ----------
 
     private fun startReceiving() {
+        clearToSend()
         stopAll()
         isSender = false
+        setActive(true)
         val options = AdvertisingOptions.Builder().setStrategy(strategy).build()
         client.startAdvertising(Build.MODEL, serviceId, connectionCallback, options)
             .addOnSuccessListener { setStatus("En attente d'un téléphone émetteur…") }
-            .addOnFailureListener { setStatus("Erreur d'annonce : ${it.message}") }
+            .addOnFailureListener {
+                setActive(false)
+                setStatus("Erreur d'annonce : ${it.message}")
+            }
     }
 
     // ---------- Envoi (découverte) ----------
@@ -374,30 +487,87 @@ class MainActivity : AppCompatActivity() {
     private fun startSending() {
         stopAll()
         isSender = true
+        searching = true
+        setActive(true)
         val options = DiscoveryOptions.Builder().setStrategy(strategy).build()
         client.startDiscovery(serviceId, discoveryCallback, options)
             .addOnSuccessListener { setStatus("Recherche d'un téléphone récepteur…") }
-            .addOnFailureListener { setStatus("Erreur de recherche : ${it.message}") }
+            .addOnFailureListener {
+                searching = false
+                setActive(false)
+                setStatus("Erreur de recherche : ${it.message}")
+            }
     }
 
     private val discoveryCallback = object : EndpointDiscoveryCallback() {
         override fun onEndpointFound(id: String, info: DiscoveredEndpointInfo) {
-            setStatus("Trouvé : ${info.endpointName}, connexion…")
-            client.requestConnection(Build.MODEL, id, connectionCallback)
-                .addOnFailureListener { setStatus("Échec de connexion : ${it.message}") }
+            if (!searching) return
+            devices[id] = info.endpointName
+            if (!connecting) showDeviceDialog()
         }
 
         override fun onEndpointLost(id: String) {
-            setStatus("Appareil perdu.")
+            if (devices.remove(id) == null || connecting) return
+            if (devices.isEmpty()) {
+                deviceDialog?.dismiss()
+                setStatus("Appareil perdu, recherche en cours…")
+            } else {
+                refreshDeviceList()
+            }
         }
+    }
+
+    private fun refreshDeviceList() {
+        val adapter = deviceAdapter ?: return
+        adapter.clear()
+        // Deux appareils du même modèle : on ajoute l'identifiant pour les distinguer
+        adapter.addAll(devices.map { (id, name) ->
+            if (devices.values.count { it == name } > 1) "$name ($id)" else name
+        })
+    }
+
+    private fun showDeviceDialog() {
+        if (isFinishing || isDestroyed) return
+        if (deviceDialog?.isShowing != true) {
+            val adapter = ArrayAdapter<String>(this, android.R.layout.simple_list_item_1, mutableListOf())
+            deviceAdapter = adapter
+            deviceDialog = AlertDialog.Builder(this)
+                .setTitle("Envoyer à…")
+                .setAdapter(adapter) { _, which ->
+                    devices.keys.elementAtOrNull(which)?.let { connectTo(it) }
+                }
+                .setNegativeButton("Annuler") { _, _ ->
+                    clearToSend()
+                    stopAll()
+                    setStatus("Envoi annulé.")
+                }
+                .setCancelable(false)
+                .show()
+        }
+        refreshDeviceList()
+    }
+
+    private fun connectTo(id: String) {
+        connecting = true
+        setStatus("Connexion à ${devices[id]}…")
+        client.requestConnection(Build.MODEL, id, connectionCallback)
+            .addOnFailureListener { connectionFailed("Échec de connexion : ${it.message}") }
+    }
+
+    private fun connectionFailed(message: String) {
+        connecting = false
+        setStatus(message)
+        if (searching && devices.isNotEmpty()) showDeviceDialog()
     }
 
     // ---------- Connexion ----------
 
     private val connectionCallback = object : ConnectionLifecycleCallback() {
         override fun onConnectionInitiated(id: String, info: ConnectionInfo) {
+            if (isFinishing || isDestroyed) return
             // Sécurité : les deux écrans doivent afficher le même code
-            AlertDialog.Builder(this@MainActivity)
+            codeDialog?.dismiss()
+            codeDialog = AlertDialog.Builder(this@MainActivity)
                 .setTitle("Connexion avec ${info.endpointName}")
                 .setMessage("Vérifiez que ce code est identique sur les deux téléphones :\n\n${info.authenticationDigits}")
                 .setCancelable(false)
@@ -411,67 +581,257 @@ class MainActivity : AppCompatActivity() {
         }
 
         override fun onConnectionResult(id: String, result: ConnectionResolution) {
+            codeDialog?.dismiss()
             when (result.status.statusCode) {
                 ConnectionsStatusCodes.STATUS_OK -> {
                     endpointId = id
+                    connecting = false
+                    searching = false
+                    devices.clear()
+                    deviceDialog?.dismiss()
                     client.stopAdvertising()
                     client.stopDiscovery()
-                    binding.pickButton.isEnabled = true
                     setStatus("Connecté. Vous pouvez envoyer ou recevoir des fichiers.")
                     if (isSender) sendOutbox()
+                    flushToSend()
                 }
                 ConnectionsStatusCodes.STATUS_CONNECTION_REJECTED ->
-                    setStatus("Connexion refusée.")
-                else -> setStatus("Connexion échouée.")
+                    connectionFailed("Connexion refusée.")
+                else -> connectionFailed("Connexion échouée.")
             }
         }
 
         override fun onDisconnected(id: String) {
+            if (id != endpointId) return   // ancienne connexion, déjà fermée par stopAll
             endpointId = null
-            binding.pickButton.isEnabled = false
-            setStatus("Déconnecté.")
+            val interrupted = transfers.size
+            clearTransfers()
+            setActive(false)
+            setStatus(
+                if (interrupted > 0) "Déconnecté : $interrupted transfert(s) interrompu(s)."
+                else "Déconnecté."
+            )
         }
     }
 
     private fun stopAll() {
+        searching = false
+        connecting = false
+        devices.clear()
+        deviceDialog?.dismiss()
+        codeDialog?.dismiss()
         client.stopAdvertising()
         client.stopDiscovery()
         client.stopAllEndpoints()
         endpointId = null
-        outgoing.clear()   // les fichiers non envoyés restent dans la file
-        binding.pickButton.isEnabled = false
+        clearTransfers()   // les fichiers non envoyés restent dans la file
+        setActive(false)
+    }
+
+    /** Écran allumé et service de premier plan pendant la recherche, la connexion et le transfert. */
+    private fun setActive(active: Boolean) {
+        if (active) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            TransferService.start(this)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            TransferService.stop(this)
+        }
+    }
+
+    // ---------- Suivi des transferts ----------
+
+    private fun clearTransfers() {
+        transfers.values.forEach { it.temp?.delete() }
+        transfers.clear()
+        incomingFiles.keys.toList().forEach { dropIncoming(it) }
+        incomingNames.clear()
+        completedIds.clear()
+        refreshTransferUi()
         binding.progressBar.progress = 0
     }
 
-    // ---------- Envoi d'un fichier ----------
+    /** Réception abandonnée : on supprime aussi le fichier partiel de Nearby. */
+    private fun dropIncoming(payloadId: Long) {
+        incomingNames.remove(payloadId)
+        completedIds.remove(payloadId)
+        incomingFiles.remove(payloadId)?.let { payload -> io.execute { deleteTemporary(payload) } }
+    }
 
-    private val pickFile =
-        registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-            if (uri != null) sendFile(uri)
+    private fun deleteTemporary(payload: Payload) {
+        try {
+            val file = payload.asFile() ?: return
+            file.asParcelFileDescriptor().close()
+            file.asUri()?.let { contentResolver.delete(it, null, null) }
+        } catch (e: Exception) {
+            // déjà supprimé
+        }
+    }
+
+    private fun refreshTransferUi() {
+        val visibility = if (transfers.isEmpty()) View.GONE else View.VISIBLE
+        binding.cancelButton.visibility = visibility
+        binding.progressText.visibility = visibility
+        if (transfers.isEmpty()) binding.progressText.text = ""
+    }
+
+    private fun transferName(id: Long, t: Transfer) =
+        if (t.sending) t.name else incomingNames[id] ?: "fichier"
+
+    private fun showProgress(id: Long, t: Transfer, done: Long, total: Long) {
+        if (total <= 0) return
+        binding.progressBar.progress = (done * 100 / total).toInt()
+        if (!t.update(done)) return
+        val text = StringBuilder(if (t.sending) "↑ " else "↓ ")
+            .append(transferName(id, t)).append("\n")
+            .append(Formatter.formatShortFileSize(this, done)).append(" / ")
+            .append(Formatter.formatShortFileSize(this, total))
+        if (t.speed >= 1) {
+            val left = ((total - done) / t.speed).toLong()
+            text.append(" · ").append(Formatter.formatShortFileSize(this, t.speed.toLong()))
+                .append("/s · reste ").append(left / 60).append(" min ").append(left % 60).append(" s")
+        }
+        binding.progressText.text = text
+    }
+
+    private fun showCancelDialog() {
+        val entries = transfers.toList()
+        if (entries.isEmpty()) return
+        AlertDialog.Builder(this)
+            .setTitle("Quel transfert annuler ?")
+            .setItems(entries.map { (id, t) -> transferName(id, t) }.toTypedArray()) { _, which ->
+                client.cancelPayload(entries[which].first)
+            }
+            .setNegativeButton("Fermer", null)
+            .show()
+    }
+
+    // ---------- Envoi de fichiers ----------
+
+    private val pickFiles =
+        registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+            sendItems(uris.map { SendItem(it, queryName(it)) })
         }
 
     private fun queryName(uri: Uri): String {
-        contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
-            ?.use { c -> if (c.moveToFirst()) return c.getString(0) }
+        try {
+            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+                ?.use { c -> if (c.moveToFirst()) c.getString(0)?.let { return it } }
+        } catch (e: Exception) {
+            // fournisseur défaillant : on prend le nom de l'adresse
+        }
         return uri.lastPathSegment ?: "fichier"
     }
 
-    private fun sendFile(uri: Uri) {
-        val target = endpointId ?: run {
-            setStatus("Pas de connexion.")
-            return
+    /** Envoie tout de suite si connecté, sinon cherche d'abord un récepteur. */
+    private fun sendItems(items: List<SendItem>) {
+        if (items.isEmpty()) return
+        toSend += items
+        when {
+            endpointId != null -> flushToSend()
+            searching -> setStatus("${toSend.size} fichier(s) prêts, choisissez le récepteur…")
+            else -> ensureReady { startSending() }
         }
-        val pfd = contentResolver.openFileDescriptor(uri, "r") ?: run {
-            setStatus("Impossible d'ouvrir le fichier.")
-            return
+    }
+
+    private fun clearToSend() {
+        toSend.forEach { it.temp?.delete() }
+        toSend.clear()
+    }
+
+    private fun flushToSend() {
+        val target = endpointId ?: return
+        val items = toSend.toList()
+        toSend.clear()
+        var failed = 0
+        for (item in items) {
+            try {
+                val pfd = contentResolver.openFileDescriptor(item.uri, "r")
+                    ?: throw IOException("fichier illisible")
+                sendPayload(target, Payload.fromFile(pfd), Transfer(item.name, true, temp = item.temp))
+            } catch (e: Exception) {
+                item.temp?.delete()
+                failed++
+            }
         }
-        val name = queryName(uri)
-        val filePayload = Payload.fromFile(pfd)
+        if (items.isNotEmpty()) {
+            setStatus(
+                "Envoi de ${items.size - failed} fichier(s)…" +
+                    if (failed > 0) " $failed illisible(s)." else ""
+            )
+        }
+    }
+
+    private fun sendPayload(target: String, payload: Payload, transfer: Transfer) {
+        transfers[payload.id] = transfer
+        refreshTransferUi()
         // On annonce d'abord le nom associé à l'id du payload fichier
-        val header = "${filePayload.id}|$name".toByteArray(Charsets.UTF_8)
+        val header = "${payload.id}|${transfer.name}".toByteArray(Charsets.UTF_8)
         client.sendPayload(target, Payload.fromBytes(header))
-        client.sendPayload(target, filePayload)
-        setStatus("Envoi de $name…")
+        client.sendPayload(target, payload).addOnFailureListener {
+            if (transfers.remove(payload.id) != null) {
+                transfer.temp?.delete()
+                refreshTransferUi()
+                setStatus("Échec de l'envoi de ${transfer.name} : ${it.message}")
+            }
+        }
+    }
+
+    // ---------- Applis installées ----------
+
+    private fun showInstalledApps() {
+        setStatus("Lecture des applis installées…")
+        io.execute {
+            val pm = packageManager
+            val apps = listOf(Intent.CATEGORY_LAUNCHER, Intent.CATEGORY_LEANBACK_LAUNCHER)
+                .flatMap { pm.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(it), 0) }
+                .map { it.activityInfo.applicationInfo }
+                .distinctBy { it.packageName }
+                .filter { it.flags and ApplicationInfo.FLAG_SYSTEM == 0 }
+                .map { pm.getApplicationLabel(it).toString() to it }
+                .sortedBy { it.first.lowercase() }
+            runOnUiThread {
+                if (isDestroyed) return@runOnUiThread
+                setStatus("${apps.size} appli(s) trouvée(s).")
+                val checked = BooleanArray(apps.size)
+                AlertDialog.Builder(this)
+                    .setTitle("Applis à envoyer")
+                    .setMultiChoiceItems(apps.map { it.first }.toTypedArray(), checked) { _, which, on ->
+                        checked[which] = on
+                    }
+                    .setPositiveButton("Envoyer") { _, _ ->
+                        exportApps(apps.filterIndexed { i, _ -> checked[i] }.map { it.second })
+                    }
+                    .setNegativeButton("Annuler", null)
+                    .show()
+            }
+        }
+    }
+
+    private fun exportApps(apps: List<ApplicationInfo>) {
+        if (apps.isEmpty()) return
+        setStatus("Préparation de ${apps.size} appli(s)…")
+        io.execute {
+            val items = apps.mapNotNull {
+                try {
+                    ApkBundle.export(this, it)
+                } catch (e: Exception) {
+                    null
+                }
+            }
+            runOnUiThread {
+                if (isDestroyed) {
+                    items.forEach { it.temp?.delete() }
+                    return@runOnUiThread
+                }
+                if (items.size < apps.size) {
+                    Toast.makeText(
+                        this, "${apps.size - items.size} appli(s) illisible(s).", Toast.LENGTH_LONG
+                    ).show()
+                }
+                sendItems(items)
+            }
+        }
     }
 
     // ---------- Envoyer plus tard ----------
@@ -566,13 +926,9 @@ class MainActivity : AppCompatActivity() {
         val target = endpointId ?: return
         var started = 0
         for (file in outboxFiles()) {
-            if (file in outgoing.values) continue
+            if (transfers.values.any { it.queueFile == file }) continue
             try {
-                val payload = Payload.fromFile(file)
-                val header = "${payload.id}|${file.name}".toByteArray(Charsets.UTF_8)
-                client.sendPayload(target, Payload.fromBytes(header))
-                client.sendPayload(target, payload)
-                outgoing[payload.id] = file
+                sendPayload(target, Payload.fromFile(file), Transfer(file.name, true, queueFile = file))
                 started++
             } catch (e: Exception) {
                 // fichier illisible : il reste dans la file
@@ -595,44 +951,46 @@ class MainActivity : AppCompatActivity() {
                         tryFinish(payloadId)
                     }
                 }
-                Payload.Type.FILE -> incomingFiles[payload.id] = payload
+                Payload.Type.FILE -> {
+                    incomingFiles[payload.id] = payload
+                    transfers[payload.id] = Transfer("", false)
+                    refreshTransferUi()
+                }
                 else -> {}
             }
         }
 
         override fun onPayloadTransferUpdate(id: String, update: PayloadTransferUpdate) {
-            when (update.status) {
-                PayloadTransferUpdate.Status.IN_PROGRESS -> {
-                    if (update.totalBytes > 0) {
-                        binding.progressBar.progress =
-                            (update.bytesTransferred * 100 / update.totalBytes).toInt()
-                    }
-                }
-                PayloadTransferUpdate.Status.SUCCESS -> {
-                    binding.progressBar.progress = 100
-                    val sent = outgoing.remove(update.payloadId)
-                    if (sent != null) {
-                        // Envoi « plus tard » réussi : le fichier sort de la file (envoi unique)
-                        sent.delete()
-                        refreshLaterButton()
-                        setStatus(
-                            if (outgoing.isEmpty()) "Envoyé : ${sent.name}. File d'attente terminée."
-                            else "Envoyé : ${sent.name} (reste ${outgoing.size})"
-                        )
-                        return
-                    }
-                    completedIds += update.payloadId
-                    tryFinish(update.payloadId)
-                }
-                PayloadTransferUpdate.Status.FAILURE -> {
-                    val failed = outgoing.remove(update.payloadId)
-                    setStatus(
-                        if (failed != null) "Échec : ${failed.name} reste en attente."
-                        else "Échec du transfert."
-                    )
-                }
-                else -> {}
+            // Les en-têtes (nom de fichier) ne sont pas suivis
+            val payloadId = update.payloadId
+            val transfer = transfers[payloadId] ?: return
+            if (update.status == PayloadTransferUpdate.Status.IN_PROGRESS) {
+                showProgress(payloadId, transfer, update.bytesTransferred, update.totalBytes)
+                return
             }
+            val name = transferName(payloadId, transfer)
+            transfers.remove(payloadId)
+            transfer.temp?.delete()
+            refreshTransferUi()
+
+            if (update.status == PayloadTransferUpdate.Status.SUCCESS) {
+                binding.progressBar.progress = 100
+                if (transfer.sending) {
+                    // Envoi « plus tard » réussi : le fichier sort de la file (envoi unique)
+                    if (transfer.queueFile?.delete() == true) refreshLaterButton()
+                    val left = transfers.values.count { it.sending }
+                    setStatus("Envoyé : $name" + if (left > 0) " (reste $left)" else "")
+                } else {
+                    completedIds += payloadId
+                    tryFinish(payloadId)
+                }
+                return
+            }
+
+            // Échec ou annulation
+            if (!transfer.sending) dropIncoming(payloadId)
+            val what = if (update.status == PayloadTransferUpdate.Status.CANCELED) "Annulé" else "Échec"
+            setStatus("$what : $name" + if (transfer.queueFile != null) " (reste en attente)" else "")
         }
     }
 
@@ -645,30 +1003,71 @@ class MainActivity : AppCompatActivity() {
         incomingNames.remove(payloadId)
         completedIds.remove(payloadId)
 
-        val dir = File(filesDir, "received").apply { mkdirs() }
-        val dest = uniqueFile(dir, File(name).name) // File(name).name évite les « ../ »
-        try {
-            val pfd = payload.asFile()?.asParcelFileDescriptor() ?: return
-            FileInputStream(pfd.fileDescriptor).use { input ->
-                dest.outputStream().use { output -> input.copyTo(output) }
+        setStatus("Enregistrement de $name…")
+        io.execute {
+            try {
+                val dest = saveIncoming(payload, File(name).name) // File(name).name évite les « ../ »
+                deleteTemporary(payload)
+                runOnUiThread { if (!isDestroyed) onFileSaved(dest) }
+            } catch (e: Exception) {
+                // La copie temporaire est conservée : c'est la seule version du fichier
+                runOnUiThread { setStatus("Erreur d'enregistrement : ${e.message}") }
             }
-            pfd.close()
-        } catch (e: Exception) {
-            setStatus("Erreur d'enregistrement : ${e.message}")
-            return
         }
+    }
 
-        receivedFiles.add(0, dest)
-        listAdapter.insert(dest.name, 0)
+    /** Copie vers Téléchargements/ApkShare, ou vers le dossier privé si c'est impossible. */
+    private fun saveIncoming(payload: Payload, name: String): File {
+        val source = payload.asFile() ?: throw IOException("fichier absent")
+        var error: Exception? = null
+        for (dir in listOf(ReceivedStorage.dir(this), ReceivedStorage.privateDir(this)).distinct()) {
+            val dest = uniqueFile(dir, name)
+            try {
+                val input = source.asUri()?.let { contentResolver.openInputStream(it) }
+                    ?: FileInputStream(source.asParcelFileDescriptor().fileDescriptor)
+                        .also { it.channel.position(0) }
+                input.use { i -> dest.outputStream().use { o -> i.copyTo(o) } }
+                MediaScannerConnection.scanFile(applicationContext, arrayOf(dest.path), null, null)
+                return dest
+            } catch (e: Exception) {
+                dest.delete()
+                error = e
+            }
+        }
+        throw error ?: IOException("aucun dossier disponible")
+    }
+
+    private fun onFileSaved(dest: File) {
+        loadReceivedFiles()
         setStatus("Reçu : ${dest.name}")
-
-        if (dest.name.endsWith(".apk", ignoreCase = true)) {
+        if (ApkBundle.isInstallable(dest.name)) {
             AlertDialog.Builder(this)
-                .setTitle("APK reçu")
+                .setTitle("Application reçue")
                 .setMessage("Installer ${dest.name} maintenant ?")
                 .setPositiveButton("Installer") { _, _ -> installApk(dest) }
                 .setNegativeButton("Plus tard", null)
                 .show()
+        }
+    }
+
+    /** Déplace vers Téléchargements/ApkShare les fichiers reçus par les anciennes versions. */
+    private fun migrateReceived() {
+        io.execute {
+            ApkBundle.tempDir(this).listFiles()?.forEach { it.delete() }
+            val old = ReceivedStorage.privateDir(this)
+            val target = ReceivedStorage.dir(this)
+            val files = old.listFiles()?.filter { it.isFile }.orEmpty()
+            if (target == old || files.isEmpty()) return@execute
+            for (file in files) {
+                val dest = uniqueFile(target, file.name)
+                try {
+                    file.copyTo(dest)
+                    if (dest.length() == file.length()) file.delete() else dest.delete()
+                } catch (e: Exception) {
+                    dest.delete()   // l'original reste en place
+                }
+            }
+            runOnUiThread { if (!isDestroyed) loadReceivedFiles() }
         }
     }
 
@@ -687,8 +1086,9 @@ class MainActivity : AppCompatActivity() {
     private fun loadReceivedFiles() {
         receivedFiles.clear()
         listAdapter.clear()
-        val dir = File(filesDir, "received")
-        dir.listFiles()?.sortedByDescending { it.lastModified() }?.forEach {
+        val dirs = listOf(ReceivedStorage.dir(this), ReceivedStorage.privateDir(this)).distinct()
+        dirs.flatMap { it.listFiles()?.toList().orEmpty() }.filter { it.isFile }
+            .sortedByDescending { it.lastModified() }.forEach {
             receivedFiles.add(it)
             listAdapter.add(it.name)
         }
@@ -697,7 +1097,7 @@ class MainActivity : AppCompatActivity() {
     // ---------- Ouverture / installation ----------
 
     private fun openReceived(file: File) {
-        if (file.name.endsWith(".apk", ignoreCase = true)) {
+        if (ApkBundle.isInstallable(file.name)) {
             installApk(file)
             return
         }
@@ -729,6 +1129,11 @@ class MainActivity : AppCompatActivity() {
                 .show()
             return
         }
+        if (ApkBundle.isBundle(file.name)) {
+            setStatus("Préparation de l'installation…")
+            ApkBundle.install(this, file) { setStatus(it) }
+            return
+        }
         val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
         val intent = Intent(Intent.ACTION_VIEW)
             .setDataAndType(uri, "application/vnd.android.package-archive")
@@ -751,5 +1156,10 @@ class MainActivity : AppCompatActivity() {
 
     private fun setStatus(text: String) {
         binding.statusText.text = text
+    }
+
+    companion object {
+        /** Fichiers confiés par le gestionnaire de fichiers pour un envoi immédiat. */
+        var handoff: List<File> = emptyList()
     }
 }

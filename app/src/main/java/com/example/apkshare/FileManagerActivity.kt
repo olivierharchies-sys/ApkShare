@@ -3,18 +3,25 @@ package com.example.apkshare
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.media.ThumbnailUtils
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.os.storage.StorageManager
+import android.provider.MediaStore
 import android.provider.Settings
 import android.text.format.Formatter
+import android.util.LruCache
+import android.util.Size
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.MimeTypeMap
 import android.widget.ArrayAdapter
 import android.widget.EditText
+import android.widget.ImageView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
@@ -23,12 +30,14 @@ import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import androidx.core.graphics.drawable.toBitmap
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import com.example.apkshare.databinding.ActivityFileManagerBinding
 import java.io.File
 import java.text.DateFormat
 import java.util.Date
+import java.util.concurrent.Executors
 
 /**
  * Gestionnaire de fichiers : parcourt les dossiers du stockage, sélection multiple,
@@ -52,24 +61,91 @@ class FileManagerActivity : AppCompatActivity() {
     private var busyDialog: AlertDialog? = null
 
     private val receivedDir: File
-        get() = File(filesDir, "received").apply { mkdirs() }
+        get() = ReceivedStorage.dir(this)
     private val outboxDir: File
         get() = File(filesDir, "outbox").apply { mkdirs() }
+
+    private var searchText = ""
+    private var searchResults: List<File>? = null   // non nul : affichage des résultats
+
+    // ---------- Miniatures ----------
+
+    private val thumbPool = Executors.newFixedThreadPool(2)
+    private val thumbs = object : LruCache<String, Bitmap>(8 * 1024 * 1024) {
+        override fun sizeOf(key: String, value: Bitmap) = value.byteCount
+    }
+    private val noThumb = mutableSetOf<String>()
+
+    private fun showIcon(view: ImageView, file: File) {
+        val key = "${file.path}:${file.lastModified()}"
+        view.tag = key
+        val cached = thumbs.get(key)
+        if (cached != null) {
+            view.setImageBitmap(cached)
+            return
+        }
+        view.setImageResource(if (file.isDirectory) R.drawable.ic_folder else R.drawable.ic_file)
+        if (file.isDirectory || key in noThumb || thumbPool.isShutdown) return
+        val mime = mimeOf(file)
+        val isApk = file.name.endsWith(".apk", ignoreCase = true)
+        if (!isApk && !mime.startsWith("image/") && !mime.startsWith("video/")) return
+        thumbPool.execute {
+            if (view.tag != key) return@execute   // ligne déjà recyclée par le défilement
+            val bitmap = try {
+                loadThumbnail(file, mime, isApk)
+            } catch (e: Throwable) {   // fichier corrompu ou mémoire insuffisante
+                null
+            }
+            runOnUiThread {
+                if (bitmap == null) {
+                    noThumb += key
+                } else {
+                    thumbs.put(key, bitmap)
+                    if (view.tag == key) view.setImageBitmap(bitmap)
+                }
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun loadThumbnail(file: File, mime: String, isApk: Boolean): Bitmap? {
+        val px = 128
+        if (isApk) {
+            val app = packageManager.getPackageArchiveInfo(file.path, 0)?.applicationInfo ?: return null
+            app.sourceDir = file.path
+            app.publicSourceDir = file.path
+            return app.loadIcon(packageManager).toBitmap(px, px)
+        }
+        val video = mime.startsWith("video/")
+        if (Build.VERSION.SDK_INT >= 29) {
+            return if (video) ThumbnailUtils.createVideoThumbnail(file, Size(px, px), null)
+            else ThumbnailUtils.createImageThumbnail(file, Size(px, px), null)
+        }
+        if (video) {
+            return ThumbnailUtils.createVideoThumbnail(file.path, MediaStore.Images.Thumbnails.MICRO_KIND)
+        }
+        val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.path, options)
+        options.inSampleSize = (minOf(options.outWidth, options.outHeight) / px).coerceAtLeast(1)
+        options.inJustDecodeBounds = false
+        return BitmapFactory.decodeFile(file.path, options)
+    }
 
     // ---------- Liste ----------
 
     private inner class FileAdapter :
-        ArrayAdapter<File>(this@FileManagerActivity, android.R.layout.simple_list_item_2) {
+        ArrayAdapter<File>(this@FileManagerActivity, R.layout.item_file) {
         override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
             val view = convertView
-                ?: layoutInflater.inflate(android.R.layout.simple_list_item_2, parent, false)
+                ?: layoutInflater.inflate(R.layout.item_file, parent, false)
             val file = getItem(position)!!
             val mark = if (selecting) (if (file in selected) "☑ " else "☐ ") else ""
-            val icon = if (file.isDirectory) "📁 " else ""
-            view.findViewById<TextView>(android.R.id.text1).text = mark + icon + file.name
+            view.findViewById<TextView>(R.id.fileName).text = mark + file.name
+            showIcon(view.findViewById(R.id.fileIcon), file)
             val info = if (file.isDirectory) "Dossier" else Formatter.formatFileSize(context, file.length())
-            view.findViewById<TextView>(android.R.id.text2).text =
-                "$info · ${dateFormat.format(Date(file.lastModified()))}"
+            val place = if (searchResults != null) "\n${file.parent}" else ""
+            view.findViewById<TextView>(R.id.fileInfo).text =
+                "$info · ${dateFormat.format(Date(file.lastModified()))}$place"
             view.setBackgroundColor(if (file in selected) 0x334488FF else 0)
             return view
         }
@@ -146,7 +222,8 @@ class FileManagerActivity : AppCompatActivity() {
 
     private fun isRoot(dir: File): Boolean = try {
         val c = dir.canonicalFile
-        c == receivedDir.canonicalFile || volumes().any { it.second.canonicalFile == c }
+        (!hasAllFilesAccess() && c == receivedDir.canonicalFile) ||
+            c == ReceivedStorage.privateDir(this).canonicalFile || volumes().any { it.second.canonicalFile == c }
     } catch (e: Exception) {
         false
     }
@@ -208,6 +285,8 @@ class FileManagerActivity : AppCompatActivity() {
                 updateBars()
             }
         }
+        binding.searchButton.setOnClickListener { showSearchDialog() }
+        binding.sendNowButton.setOnClickListener { sendNow() }
         binding.sortButton.setOnClickListener { showSortDialog() }
         binding.pasteButton.setOnClickListener { paste() }
         binding.permissionButton.setOnClickListener { requestAccess() }
@@ -226,6 +305,7 @@ class FileManagerActivity : AppCompatActivity() {
             override fun handleOnBackPressed() {
                 when {
                     selecting -> exitSelection()
+                    searchResults != null -> navigate(currentDir)
                     canGoUp() -> navigate(currentDir.parentFile!!)
                     else -> finish()
                 }
@@ -250,6 +330,7 @@ class FileManagerActivity : AppCompatActivity() {
     override fun onDestroy() {
         super.onDestroy()
         busyDialog?.dismiss()
+        thumbPool.shutdownNow()
     }
 
     private fun checkAccessChanged() {
@@ -266,6 +347,7 @@ class FileManagerActivity : AppCompatActivity() {
 
     private fun navigate(dir: File) {
         currentDir = dir
+        searchResults = null
         selected.clear()
         selecting = false
         refresh()
@@ -298,18 +380,25 @@ class FileManagerActivity : AppCompatActivity() {
     }
 
     private fun refresh() {
-        val all = currentDir.listFiles()
+        val results = searchResults?.filter { it.exists() }
+        val all = if (results != null) results.toTypedArray() else currentDir.listFiles()
         val list = sorted(all?.toList() ?: emptyList())
         adapter.clear()
         adapter.addAll(list)
-        binding.emptyText.text = if (all == null) "Dossier inaccessible." else "Dossier vide."
+        binding.emptyText.text = when {
+            results != null -> "Aucun résultat."
+            all == null -> "Dossier inaccessible."
+            else -> "Dossier vide."
+        }
         binding.emptyText.visibility = if (list.isEmpty()) View.VISIBLE else View.GONE
         binding.fileList.visibility = if (list.isEmpty()) View.GONE else View.VISIBLE
         updateBars()
     }
 
     private fun updateBars() {
-        binding.pathText.text = currentDir.absolutePath
+        binding.pathText.text =
+            if (searchResults != null) "Recherche « $searchText » dans ${currentDir.absolutePath}"
+            else currentDir.absolutePath
         binding.countText.text = "${adapter.count} élément(s)"
         binding.upButton.isEnabled = canGoUp()
         binding.permissionCard.visibility = if (hasAllFilesAccess()) View.GONE else View.VISIBLE
@@ -332,6 +421,41 @@ class FileManagerActivity : AppCompatActivity() {
         selecting = false
         adapter.notifyDataSetChanged()
         updateBars()
+    }
+
+    private fun showSearchDialog() {
+        val input = EditText(this).apply {
+            hint = "Nom ou partie du nom"
+            setText(searchText)
+            setSingleLine()
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Rechercher dans ce dossier")
+            .setView(input)
+            .setPositiveButton("Rechercher") { _, _ ->
+                val text = input.text.toString().trim()
+                if (text.isNotEmpty()) search(text)
+            }
+            .setNegativeButton("Annuler", null)
+            .show()
+    }
+
+    private fun search(text: String) {
+        val dir = currentDir
+        val max = 500
+        var found = emptyList<File>()
+        runBusy("Recherche…", {
+            found = dir.walkTopDown()
+                .filter { it != dir && it.name.contains(text, ignoreCase = true) }
+                .take(max).toList()
+            if (found.size == max) "Affichage limité aux $max premiers résultats." else ""
+        }) { message ->
+            navigate(dir)
+            searchText = text
+            searchResults = found
+            refresh()
+            if (message.isNotEmpty()) toast(message)
+        }
     }
 
     private fun showSortDialog() {
@@ -357,7 +481,7 @@ class FileManagerActivity : AppCompatActivity() {
         FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
 
     private fun openFile(file: File) {
-        if (file.name.endsWith(".apk", ignoreCase = true)) {
+        if (ApkBundle.isInstallable(file.name)) {
             installApk(file)
             return
         }
@@ -397,6 +521,11 @@ class FileManagerActivity : AppCompatActivity() {
                 }
                 .setNegativeButton("Annuler") { _, _ -> pendingInstall = null }
                 .show()
+            return
+        }
+        if (ApkBundle.isBundle(file.name)) {
+            toast("Préparation de l'installation…")
+            ApkBundle.install(this, file) { toast(it) }
             return
         }
         try {
@@ -506,7 +635,7 @@ class FileManagerActivity : AppCompatActivity() {
         }) { message ->
             if (cut) clipFiles = emptyList()
             toast(message)
-            refresh()
+            navigate(dest)
         }
     }
 
@@ -548,7 +677,7 @@ class FileManagerActivity : AppCompatActivity() {
                     name.isEmpty() -> {}
                     name.contains('/') || name.contains('\\') -> toast("Nom invalide.")
                     File(currentDir, name).exists() -> toast("Ce nom existe déjà.")
-                    File(currentDir, name).mkdir() -> refresh()
+                    File(currentDir, name).mkdir() -> navigate(currentDir)
                     else -> toast("Impossible de créer le dossier.")
                 }
             }
@@ -636,6 +765,21 @@ class FileManagerActivity : AppCompatActivity() {
                 "Contenu : $count fichier(s), ${Formatter.formatFileSize(this, size)}"
             }) { detail -> show(detail) }
         }
+    }
+
+    /** Confie la sélection à l'écran principal, qui cherche un récepteur si besoin. */
+    private fun sendNow() {
+        val files = selected.filter { it.isFile }
+        if (files.isEmpty()) {
+            toast("Sélectionnez au moins un fichier (les dossiers ne s'envoient pas).")
+            return
+        }
+        MainActivity.handoff = files
+        startActivity(
+            Intent(this, MainActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        )
+        finish()
     }
 
     /** Copie les fichiers dans la file « Envoyer plus tard » de l'écran principal. */
